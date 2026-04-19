@@ -6,6 +6,7 @@ import (
 	"github.com/gothinkster/golang-gin-realworld-example-app/common"
 	"github.com/gothinkster/golang-gin-realworld-example-app/users"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type ArticleModel struct {
@@ -347,6 +348,65 @@ func (model *ArticleModel) setTags(tags []string) error {
 	}
 	model.Tags = tagList
 	return nil
+}
+
+func ResolveTagsTx(tx *gorm.DB, names []string) ([]TagModel, error) {
+	if len(names) == 0 {
+		return []TagModel{}, nil
+	}
+
+	uniq := make([]string, 0, len(names))
+	seen := map[string]struct{}{}
+	for _, n := range names {
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		uniq = append(uniq, n)
+	}
+
+	toCreate := make([]TagModel, 0, len(uniq))
+	for _, n := range uniq {
+		toCreate = append(toCreate, TagModel{Tag: n})
+	}
+	if err := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "tag"}},
+		DoNothing: true,
+	}).Create(&toCreate).Error; err != nil {
+		return nil, err
+	}
+
+	var tags []TagModel
+	if err := tx.Where("tag IN ?", uniq).Find(&tags).Error; err != nil {
+		return nil, err
+	}
+	return tags, nil
+}
+
+func (model *ArticleModel) UpdateTx(data interface{}, reqTags []string) error {
+	db := common.GetDB()
+	err := db.Transaction(func(tx *gorm.DB) error {
+		tags, err := ResolveTagsTx(tx, reqTags)
+		if err != nil {
+			return err
+		}
+
+		if err := tx.Model(model).
+			Omit("Tags").
+			Updates(data).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(model).
+			Association("Tags").
+			Replace(tags); err != nil {
+			return err
+		}
+
+		return nil
+	})
+
+	return err
 }
 
 func (model *ArticleModel) Update(data interface{}) error {
